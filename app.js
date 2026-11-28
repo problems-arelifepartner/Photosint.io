@@ -1,294 +1,355 @@
-// Register Interface Selectors
-const dropzone = document.getElementById('dropzone');
-const imageInput = document.getElementById('imageInput');
-const preview = document.getElementById('preview');
-const previewContainer = document.getElementById('previewContainer');
-const perfMeter = document.getElementById('perfMeter');
-const msVal = document.getElementById('msVal');
+/* Photosint.io — forensic console + LSB steganography suite
+   Rewritten app.js: EXIF/GPS analysis + working payload injection/extraction */
 
-// Tab Configuration Panels
-const tabAnalyzeBtn = document.getElementById('tabAnalyzeBtn');
-const tabInjectBtn = document.getElementById('tabInjectBtn');
-const panelAnalyze = document.getElementById('panelAnalyze');
-const panelInject = document.getElementById('panelInject');
+(() => {
+  const $ = (id) => document.getElementById(id);
 
-// Encoder Interface Hooks
-const payloadText = document.getElementById('payloadText');
-const generatePayloadBtn = document.getElementById('generatePayloadBtn');
-const terminalScreen = document.getElementById('terminalScreen');
-const bitplanePreview = document.getElementById('bitplanePreview');
+  const dropzone = $('dropzone');
+  const imageInput = $('imageInput');
+  const preview = $('preview');
+  const previewContainer = $('previewContainer');
+  const perfMeter = $('perfMeter');
+  const msVal = $('msVal');
+  const bitplanePreview = $('bitplanePreview');
 
-let globalLoadedImage = null; 
-let currentFileName = "unknown_file";
+  const osintData = $('osintData');
+  const gpsData = $('gpsData');
+  const stegoData = $('stegoData');
 
-// Tab Interaction Handlers
-tabAnalyzeBtn.addEventListener('click', () => switchTab('analyze'));
-tabInjectBtn.addEventListener('click', () => switchTab('inject'));
+  const tabAnalyzeBtn = $('tabAnalyzeBtn');
+  const tabInjectBtn = $('tabInjectBtn');
+  const panelAnalyze = $('panelAnalyze');
+  const panelInject = $('panelInject');
 
-function switchTab(mode) {
-    if (mode === 'analyze') {
-        tabAnalyzeBtn.className = "border-b-2 border-blue-500 pb-3 text-blue-400 font-bold px-1";
-        tabInjectBtn.className = "border-b-2 border-transparent pb-3 text-slate-400 hover:text-slate-200 px-1";
-        panelAnalyze.classList.remove('hidden');
-        panelInject.classList.add('hidden');
-        writeToTerminal("ui_state", "Switched panel interface context to: FORENSIC_DECODER");
-    } else {
-        tabInjectBtn.className = "border-b-2 border-purple-500 pb-3 text-purple-400 font-bold px-1";
-        tabAnalyzeBtn.className = "border-b-2 border-transparent pb-3 text-slate-400 hover:text-slate-200 px-1";
-        panelInject.classList.remove('hidden');
-        panelAnalyze.classList.add('hidden');
-        writeToTerminal("ui_state", "Switched panel interface context to: INJECT_PAYLOAD_MATRIX");
-    }
-}
+  const payloadText = $('payloadText');
+  const generatePayloadBtn = $('generatePayloadBtn');
 
-// Low-Level Virtual Terminal Pipeline
-function writeToTerminal(tag, message, colorClass = "text-emerald-400/90") {
-    const timestamp = new Date().toISOString().substr(11, 8);
+  const terminalScreen = $('terminalScreen');
+
+  // Internal state
+  let currentImage = null;     // HTMLImageElement
+  let currentCanvas = null;    // offscreen canvas holding raw pixel data
+  let currentCtx = null;
+  let currentImageData = null; // ImageData of the loaded image
+  let currentFileName = 'image';
+
+  // ---------- Terminal logging ----------
+  function log(msg, tone = 'ok') {
+    const colors = { ok: 'text-emerald-400/90', warn: 'text-yellow-400/90', err: 'text-red-400/90', sys: 'text-slate-500' };
     const line = document.createElement('div');
-    line.className = colorClass;
-    line.innerHTML = `<span class="text-slate-600">[${timestamp}] [${sanitizeHTML(tag)}]</span> ${sanitizeHTML(message)}`;
+    line.innerHTML = `<span class="${colors.sys}">[${new Date().toLocaleTimeString()}]</span> <span class="${colors[tone] || colors.ok}">${msg}</span>`;
     terminalScreen.appendChild(line);
     terminalScreen.scrollTop = terminalScreen.scrollHeight;
-}
+  }
 
-// Event Triggers for Drag & Drop Functionality
-dropzone.addEventListener('click', () => imageInput.click());
-dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('border-blue-500', 'bg-blue-950/20'); });
-dropzone.addEventListener('dragleave', () => { dropzone.classList.remove('border-blue-500', 'bg-blue-950/20'); });
-dropzone.addEventListener('drop', (e) => {
+  function showPerf(ms) {
+    perfMeter.classList.remove('hidden');
+    msVal.textContent = ms.toFixed(1);
+  }
+
+  // ---------- Tabs ----------
+  function activateTab(which) {
+    const analyzing = which === 'analyze';
+    panelAnalyze.classList.toggle('hidden', !analyzing);
+    panelInject.classList.toggle('hidden', analyzing);
+
+    tabAnalyzeBtn.classList.toggle('border-blue-500', analyzing);
+    tabAnalyzeBtn.classList.toggle('text-blue-400', analyzing);
+    tabAnalyzeBtn.classList.toggle('font-bold', analyzing);
+    tabAnalyzeBtn.classList.toggle('border-transparent', !analyzing);
+    tabAnalyzeBtn.classList.toggle('text-slate-400', !analyzing);
+
+    tabInjectBtn.classList.toggle('border-purple-500', !analyzing);
+    tabInjectBtn.classList.toggle('text-purple-400', !analyzing);
+    tabInjectBtn.classList.toggle('font-bold', !analyzing);
+    tabInjectBtn.classList.toggle('border-transparent', analyzing);
+    tabInjectBtn.classList.toggle('text-slate-400', analyzing);
+  }
+  tabAnalyzeBtn.addEventListener('click', () => activateTab('analyze'));
+  tabInjectBtn.addEventListener('click', () => activateTab('inject'));
+
+  // ---------- File input / dropzone ----------
+  dropzone.addEventListener('click', () => imageInput.click());
+  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('border-blue-500/50'); });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('border-blue-500/50'));
+  dropzone.addEventListener('drop', (e) => {
     e.preventDefault();
-    dropzone.classList.remove('border-blue-500', 'bg-blue-950/20');
-    if (e.dataTransfer.files.length) {
-        currentFileName = e.dataTransfer.files[0].name;
-        processMediaFile(e.dataTransfer.files[0]);
-    }
-});
-imageInput.addEventListener('change', (e) => { 
-    if (e.target.files.length) {
-        currentFileName = e.target.files[0].name;
-        processMediaFile(e.target.files[0]);
-    }
-});
+    dropzone.classList.remove('border-blue-500/50');
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+  });
+  imageInput.addEventListener('change', (e) => {
+    if (e.target.files && e.target.files[0]) handleFile(e.target.files[0]);
+  });
 
-// Central Ingestion Engine
-function processMediaFile(file) {
+  function handleFile(file) {
     if (!file.type.startsWith('image/')) {
-        writeToTerminal("core_error", "Ingestion aborted: Target context descriptor is not a valid image frame.", "text-red-400 font-bold");
-        alert('Validation Failure: Input must be a structural image format.');
-        return;
+      log('Rejected non-image file: ' + file.name, 'err');
+      return;
+    }
+    currentFileName = file.name.replace(/\.[^.]+$/, '') || 'image';
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        currentImage = img;
+        preview.src = ev.target.result;
+        previewContainer.classList.remove('hidden');
+        loadIntoCanvas(img);
+        runExif(file, img);
+        runStegoScan();
+        payloadText.disabled = false;
+        payloadText.placeholder = 'Enter your secret message to embed...';
+        generatePayloadBtn.disabled = false;
+        activateTab('analyze');
+        log(`Loaded ${file.name} (${img.naturalWidth}x${img.naturalHeight})`);
+      };
+      img.onerror = () => log('Failed to decode image data.', 'err');
+      img.src = ev.target.result;
+    };
+    reader.onerror = () => log('Failed to read file from disk.', 'err');
+    reader.readAsDataURL(file);
+  }
+
+  function loadIntoCanvas(img) {
+    const t0 = performance.now();
+    currentCanvas = document.createElement('canvas');
+    currentCanvas.width = img.naturalWidth;
+    currentCanvas.height = img.naturalHeight;
+    currentCtx = currentCanvas.getContext('2d', { willReadFrequently: true });
+    currentCtx.drawImage(img, 0, 0);
+    currentImageData = currentCtx.getImageData(0, 0, currentCanvas.width, currentCanvas.height);
+    showPerf(performance.now() - t0);
+    updateBitplanePreview(currentImageData);
+  }
+
+  // ---------- EXIF / GPS analysis ----------
+  function runExif(file, img) {
+    if (typeof EXIF === 'undefined') {
+      osintData.innerHTML = '<span class="text-red-400">EXIF library failed to load.</span>';
+      return;
+    }
+    EXIF.getData(file, function () {
+      const tags = EXIF.getAllTags(this);
+      renderOsint(tags, file, img);
+      renderGps(tags);
+    });
+  }
+
+  function renderOsint(tags, file, img) {
+    const rows = [];
+    const add = (label, val) => { if (val !== undefined && val !== null && val !== '') rows.push([label, val]); };
+
+    add('File name', file.name);
+    add('File size', `${(file.size / 1024).toFixed(1)} KB`);
+    add('MIME type', file.type);
+    add('Dimensions', `${img.naturalWidth} x ${img.naturalHeight}`);
+    add('Make', tags.Make);
+    add('Model', tags.Model);
+    add('Software', tags.Software);
+    add('Lens model', tags.LensModel);
+    add('Date taken', tags.DateTimeOriginal || tags.DateTime);
+    add('Exposure time', tags.ExposureTime ? `${tags.ExposureTime}s` : undefined);
+    add('F-number', tags.FNumber ? `f/${tags.FNumber}` : undefined);
+    add('ISO', tags.ISOSpeedRatings);
+    add('Focal length', tags.FocalLength ? `${tags.FocalLength}mm` : undefined);
+    add('Orientation', tags.Orientation);
+
+    if (!rows.length) {
+      osintData.innerHTML = '<span class="text-slate-600">No EXIF metadata found in this file.</span>';
+      log('No EXIF metadata present (file may be stripped or a screenshot).', 'warn');
+      return;
+    }
+    osintData.innerHTML = rows.map(([k, v]) =>
+      `<div><span class="text-slate-600">${k}:</span> <span class="text-slate-300">${v}</span></div>`
+    ).join('');
+    log(`Extracted ${rows.length} EXIF field(s).`);
+  }
+
+  function renderGps(tags) {
+    if (!tags.GPSLatitude || !tags.GPSLongitude) {
+      gpsData.textContent = 'No GPS tags present in EXIF data.';
+      return;
+    }
+    const toDecimal = (dms, ref) => {
+      const deg = dms[0] + dms[1] / 60 + dms[2] / 3600;
+      return (ref === 'S' || ref === 'W') ? -deg : deg;
+    };
+    const lat = toDecimal(tags.GPSLatitude, tags.GPSLatitudeRef);
+    const lon = toDecimal(tags.GPSLongitude, tags.GPSLongitudeRef);
+    gpsData.innerHTML = `
+      <div>Lat: <span class="text-emerald-300">${lat.toFixed(6)}</span>, Lon: <span class="text-emerald-300">${lon.toFixed(6)}</span></div>
+      <div class="mt-1"><a class="text-blue-400 underline" href="https://www.google.com/maps?q=${lat},${lon}" target="_blank" rel="noopener">View on map</a></div>
+    `;
+    log(`GPS coordinates recovered: ${lat.toFixed(6)}, ${lon.toFixed(6)}`, 'warn');
+  }
+
+  // ---------- LSB steganography: shared bit helpers ----------
+  // Message is stored as: [32-bit big-endian length in bytes][UTF-8 bytes of message]
+  // Bits are written into the LSB of R,G,B channels only, in order, skipping alpha.
+
+  function strToBytes(str) {
+    return new TextEncoder().encode(str);
+  }
+  function bytesToStr(bytes) {
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  }
+
+  function bytesToBits(bytes) {
+    const bits = [];
+    for (const byte of bytes) {
+      for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
+    }
+    return bits;
+  }
+
+  function encodeLSB(imageData, message) {
+    const data = imageData.data; // Uint8ClampedArray, RGBA RGBA ...
+    const msgBytes = strToBytes(message);
+    const lenBytes = new Uint8Array(4);
+    new DataView(lenBytes.buffer).setUint32(0, msgBytes.length, false);
+
+    const payloadBytes = new Uint8Array(4 + msgBytes.length);
+    payloadBytes.set(lenBytes, 0);
+    payloadBytes.set(msgBytes, 4);
+
+    const bits = bytesToBits(payloadBytes);
+
+    // 3 usable channels per pixel (R,G,B) — skip alpha at index%4===3
+    const capacityBits = Math.floor(data.length / 4) * 3;
+    if (bits.length > capacityBits) {
+      throw new Error(`Message too large: needs ${bits.length} bits, image holds ${capacityBits}.`);
     }
 
-    writeToTerminal("file_io", `Intercepted file handle array allocation: "${file.name}" (${file.size} bytes)`);
-    const initialTime = performance.now();
-    const objectURL = URL.createObjectURL(file);
-    preview.src = objectURL;
-    previewContainer.classList.remove('hidden');
+    let bitIdx = 0;
+    for (let i = 0; i < data.length && bitIdx < bits.length; i += 4) {
+      for (let ch = 0; ch < 3 && bitIdx < bits.length; ch++) {
+        data[i + ch] = (data[i + ch] & 0xFE) | bits[bitIdx];
+        bitIdx++;
+      }
+    }
+    return imageData;
+  }
 
-    const imageElement = new Image();
-    imageElement.src = objectURL;
-    imageElement.onload = function() {
-        globalLoadedImage = imageElement; 
-        
-        payloadText.disabled = false;
-        payloadText.placeholder = "Type custom secret message to embed here...";
-        generatePayloadBtn.disabled = false;
+  function decodeLSB(imageData) {
+    const data = imageData.data;
 
-        runBitwiseSteganalysis(imageElement);
-        URL.revokeObjectURL(objectURL); 
-        
-        const finalTime = performance.now();
-        msVal.innerText = Math.round(finalTime - initialTime);
-        perfMeter.classList.remove('hidden');
-        writeToTerminal("perf_clock", `Image array loaded completely inside sandbox context in ${Math.round(finalTime - initialTime)}ms`);
+    // Read first 32 bits (length header) from R,G,B channels
+    const readBits = (startBit, count) => {
+      const bits = [];
+      let bitIdx = 0;
+      for (let i = 0; i < data.length && bits.length < startBit + count; i += 4) {
+        for (let ch = 0; ch < 3; ch++) {
+          if (bitIdx >= startBit && bits.length < startBit + count) {
+            bits.push(data[i + ch] & 1);
+          }
+          bitIdx++;
+          if (bitIdx >= startBit + count) break;
+        }
+      }
+      return bits;
     };
 
-    // Parse Image Header Segments via EXIF Engine
-    EXIF.getData(file, function() {
-        const osintDiv = document.getElementById('osintData');
-        const gpsDiv = document.getElementById('gpsData');
+    const bitsToBytes = (bits) => {
+      const bytes = new Uint8Array(Math.floor(bits.length / 8));
+      for (let i = 0; i < bytes.length; i++) {
+        let byte = 0;
+        for (let b = 0; b < 8; b++) byte = (byte << 1) | bits[i * 8 + b];
+        bytes[i] = byte;
+      }
+      return bytes;
+    };
 
-        const deviceMake = EXIF.getTag(this, "Make") || "Not Found";
-        const deviceModel = EXIF.getTag(this, "Model") || "Not Found";
-        const dateCaptured = EXIF.getTag(this, "DateTime") || "Not Found";
-        const softwareApplied = EXIF.getTag(this, "Software") || "Not Found";
-        const profile = EXIF.getTag(this, "InteroperabilityIndex") || "None Checked";
-        const uniqueID = EXIF.getTag(this, "ImageUniqueID") || "None Gen-1";
+    const lenBits = readBits(0, 32);
+    const lenBytes = bitsToBytes(lenBits);
+    const msgLength = new DataView(lenBytes.buffer).getUint32(0, false);
 
-        writeToTerminal("exif_miner", `Parsing complete metadata markers. Make: ${deviceMake} | Model: ${deviceModel}`);
-
-        let diagnosticNote = "";
-        if (deviceMake === "Not Found" && deviceModel === "Not Found") {
-            diagnosticNote = `
-                <div class="sm:col-span-2 text-amber-500 text-[11px] mt-2 border border-amber-900/30 bg-amber-950/10 p-2 rounded leading-relaxed">
-                    ⚠️ <strong>Forensic Notice:</strong> Binary headers are blank. This suggests image distribution compression (e.g., download via WhatsApp or a local device screenshot).
-                </div>
-            `;
-            writeToTerminal("forensic_alert", "Header signatures match compressed distribution profiles (Metadata missing).", "text-amber-400 font-bold");
-        }
-
-        osintDiv.innerHTML = `
-            <div><span class="text-slate-600">MANUFACTURER:</span> <span class="text-slate-200">${sanitizeHTML(deviceMake)}</span></div>
-            <div><span class="text-slate-600">DEVICE MODEL:</span> <span class="text-slate-200">${sanitizeHTML(deviceModel)}</span></div>
-            <div><span class="text-slate-600">CAPTURE DATE:</span> <span class="text-slate-200">${sanitizeHTML(dateCaptured)}</span></div>
-            <div><span class="text-slate-600">SOFTWARE LAYER:</span> <span class="text-slate-200">${sanitizeHTML(softwareApplied)}</span></div>
-            <div><span class="text-slate-600">MATRIX PROFILE:</span> <span class="text-slate-300 font-bold">${sanitizeHTML(profile)}</span></div>
-            <div><span class="text-slate-600">IMAGE UNIQUE ID:</span> <span class="text-slate-300 text-[11px]">${sanitizeHTML(uniqueID)}</span></div>
-            ${diagnosticNote}
-        `;
-
-        const latData = EXIF.getTag(this, "GPSLatitude");
-        const latRef = EXIF.getTag(this, "GPSLatitudeRef");
-        const lonData = EXIF.getTag(this, "GPSLongitude");
-        const lonRef = EXIF.getTag(this, "GPSLongitudeRef");
-
-        if (latData && lonData) {
-            const calculatedLat = convertRationalToDecimal(latData, latRef);
-            const calculatedLon = convertRationalToDecimal(lonData, lonRef);
-            writeToTerminal("geoint_match", `Found valid tracking coordinate map coordinates: ${calculatedLat}, ${calculatedLon}`, "text-emerald-400 font-bold");
-            gpsDiv.innerHTML = `
-                <div class="text-emerald-400 font-bold mb-1">✓ Coordinates Extracted Successfully</div>
-                <span class="text-slate-300">${calculatedLat.toFixed(6)}, ${calculatedLon.toFixed(6)}</span>
-                <a href="https://maps.google.com/?q=${calculatedLat},${calculatedLon}" target="_blank" class="block text-xs text-blue-400 underline mt-2 hover:text-blue-300">
-                    Open Coordinates in Google Maps External Target ↗
-                </a>
-            `;
-        } else {
-            gpsDiv.innerHTML = `<span class="text-slate-600">No geo-position coordinates embedded in this container.</span>`;
-            writeToTerminal("geoint_scan", "Zero positional coordinate data located in image directory tags.");
-        }
-    });
-}
-
-function convertRationalToDecimal(coordinateArray, coordinateRef) {
-    let deg = coordinateArray[0].numerator / coordinateArray[0].denominator;
-    let min = coordinateArray[1].numerator / coordinateArray[1].denominator;
-    let sec = coordinateArray[2].numerator / coordinateArray[2].denominator;
-    let decimalDegrees = deg + (min / 60) + (sec / 3600);
-    return (coordinateRef === "S" || coordinateRef === "W") ? -decimalDegrees : decimalDegrees;
-}
-
-// Scan Pixels for LSB Steganographic Content
-function runBitwiseSteganalysis(img) {
-    const hiddenCanvas = document.createElement('canvas');
-    const canvasContext = hiddenCanvas.getContext('2d');
-    hiddenCanvas.width = img.width;
-    hiddenCanvas.height = img.height;
-    canvasContext.drawImage(img, 0, 0);
-
-    const pixelDataArray = canvasContext.getImageData(0, 0, hiddenCanvas.width, hiddenCanvas.height).data;
-    let currentBitString = "";
-    let accumulatedText = "";
-    let previewBits = "";
-    const analysisLimit = Math.min(pixelDataArray.length, 120000); 
-
-    writeToTerminal("stego_scan", `Analyzing pixel matrix bit arrays... Bound threshold set to ${analysisLimit} bytes.`);
-
-    for (let i = 0; i < analysisLimit; i++) {
-        if ((i + 1) % 4 === 0) continue; 
-
-        const activeBit = (pixelDataArray[i] & 1);
-        currentBitString += activeBit;
-        
-        // Populate display monitor array with first 48 bits analyzed
-        if (previewBits.length < 48) {
-            previewBits += activeBit;
-            if (previewBits.length % 8 === 0) previewBits += " ";
-        }
-
-        if (currentBitString.length === 8) {
-            const characterCode = parseInt(currentBitString, 2);
-            if (characterCode === 0) break; 
-            
-            if (characterCode >= 32 && characterCode <= 126) {
-                accumulatedText += String.fromCharCode(characterCode);
-            }
-            currentBitString = "";
-        }
-        if (accumulatedText.length > 300) break;
+    const capacityBits = Math.floor(data.length / 4) * 3;
+    if (!Number.isFinite(msgLength) || msgLength <= 0 || (32 + msgLength * 8) > capacityBits || msgLength > 200000) {
+      return null; // no plausible payload
     }
 
-    bitplanePreview.innerText = previewBits;
-    const stegoOutputDiv = document.getElementById('stegoData');
-    
-    if (accumulatedText.trim().length > 2) {
-        stegoOutputDiv.className = "text-xs font-mono text-emerald-400 bg-emerald-950/20 p-3 rounded-lg border border-emerald-900/40 whitespace-pre-wrap break-all";
-        stegoOutputDiv.innerText = `[Payload Decoded]\n"${accumulatedText}"`;
-        writeToTerminal("stego_found", `Successfully decoded hidden standard text block payload match: "${accumulatedText.substring(0, 20)}..."`, "text-purple-400 font-bold");
+    const msgBits = readBits(32, msgLength * 8);
+    const msgBytes = bitsToBytes(msgBits);
+    try {
+      return bytesToStr(msgBytes);
+    } catch {
+      return null;
+    }
+  }
+
+  function updateBitplanePreview(imageData) {
+    const data = imageData.data;
+    const bits = [];
+    // last 48 bits = last 16 pixels' R channel LSBs, shown for visual effect
+    for (let i = data.length - 4; bits.length < 48 && i >= 0; i -= 4) {
+      bits.push(data[i] & 1, data[i + 1] & 1, data[i + 2] & 1);
+    }
+    bits.length = 48;
+    const grouped = [];
+    for (let i = 0; i < bits.length; i += 8) grouped.push(bits.slice(i, i + 8).join(''));
+    bitplanePreview.textContent = grouped.join(' ');
+  }
+
+  function runStegoScan() {
+    if (!currentImageData) return;
+    const t0 = performance.now();
+    const found = decodeLSB(currentImageData);
+    showPerf(performance.now() - t0);
+    if (found) {
+      stegoData.textContent = `Hidden payload detected:\n"${found}"`;
+      log('LSB scan found an embedded payload.', 'warn');
     } else {
-        stegoOutputDiv.className = "text-xs font-mono text-slate-500 bg-black/40 p-3 rounded-lg border border-slate-900";
-        stegoOutputDiv.innerText = "No readable standard text found encoded in the lower bitplanes.";
-        writeToTerminal("stego_scan", "Bitplane signature scan complete: Clean state verified.");
+      stegoData.textContent = 'No LSB-encoded payload detected in this image.';
+      log('LSB scan complete — clean image.');
     }
-}
+  }
 
-// --- LSB ENCODER MACHINE ---
-generatePayloadBtn.addEventListener('click', () => {
-    if (!globalLoadedImage) return;
-
-    const messageToHide = payloadText.value;
-    if (!messageToHide) {
-        writeToTerminal("stego_err", "Injection rejected: Missing payload stream content buffer input.", "text-red-400");
-        alert("Payload processing rejected: Text buffer cannot be empty.");
-        return;
+  // ---------- Inject payload ----------
+  generatePayloadBtn.addEventListener('click', () => {
+    if (!currentImage || !currentCanvas) {
+      log('No image loaded — cannot inject payload.', 'err');
+      return;
     }
-
-    writeToTerminal("stego_inject", "Initializing payload bitwise injection engine sequence...");
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    canvas.width = globalLoadedImage.width;
-    canvas.height = globalLoadedImage.height;
-    ctx.drawImage(globalLoadedImage, 0, 0);
-
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const data = imgData.data;
-
-    let binaryPayload = "";
-    for (let i = 0; i < messageToHide.length; i++) {
-        let binChar = messageToHide.charCodeAt(i).toString(2);
-        binaryPayload += "0".repeat(8 - binChar.length) + binChar;
-    }
-    binaryPayload += "00000000"; // Null terminator stop sign string array marker
-
-    if (binaryPayload.length > (data.length * 0.75)) {
-        writeToTerminal("stego_fail", "Memory exception: Payload array density limits overflow container capacity.", "text-red-500 font-bold");
-        alert("Payload volume overflow: Message string size is too large for this image dimensions.");
-        return;
+    const message = payloadText.value;
+    if (!message.trim()) {
+      log('Payload text is empty.', 'err');
+      return;
     }
 
-    let payloadBitIndex = 0;
-    let trackingMonitorBits = "";
-    
-    for (let i = 0; i < data.length; i++) {
-        if ((i + 1) % 4 === 0) continue; 
+    try {
+      const t0 = performance.now();
 
-        if (payloadBitIndex < binaryPayload.length) {
-            data[i] = (data[i] & 0xFE) | parseInt(binaryPayload[payloadBitIndex], 10);
-            
-            if (trackingMonitorBits.length < 48) {
-                trackingMonitorBits += binaryPayload[payloadBitIndex];
-                if (trackingMonitorBits.length % 8 === 0) trackingMonitorBits += " ";
-            }
-            payloadBitIndex++;
-        } else {
-            break;
-        }
+      // Work on a FRESH copy of the pixel data so re-clicking doesn't
+      // stack encodes on top of an already-modified buffer.
+      const workCanvas = document.createElement('canvas');
+      workCanvas.width = currentCanvas.width;
+      workCanvas.height = currentCanvas.height;
+      const workCtx = workCanvas.getContext('2d');
+      workCtx.drawImage(currentImage, 0, 0);
+      let imgData = workCtx.getImageData(0, 0, workCanvas.width, workCanvas.height);
+
+      imgData = encodeLSB(imgData, message);
+      workCtx.putImageData(imgData, 0, 0);
+
+      const elapsed = performance.now() - t0;
+      showPerf(elapsed);
+      updateBitplanePreview(imgData);
+
+      workCanvas.toBlob((blob) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${currentFileName}-encoded.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        log(`Payload injected (${strToBytes(message).length} bytes) and PNG downloaded.`);
+      }, 'image/png');
+    } catch (err) {
+      log('Injection failed: ' + err.message, 'err');
     }
+  });
 
-    ctx.putImageData(imgData, 0, 0);
-    bitplanePreview.className = "bg-purple-950/20 p-3 rounded-xl border border-purple-900/40 font-mono text-purple-400 text-xs tracking-wider break-all min-h-[4rem]";
-    bitplanePreview.innerText = trackingMonitorBits + "... [Payload Latched]";
-
-    writeToTerminal("stego_success", `Injected ${binaryPayload.length} bits smoothly into lossless RGBA mapping structure. Packaging data container...`, "text-purple-400 font-bold");
-
-    // Process immediate automatic file download wrapper execution link
-    const link = document.createElement('a');
-    link.download = 'photosint_stego_payload.png';
-    link.href = canvas.toDataURL('image/png');
-    link.click();
-    writeToTerminal("file_export", "Compiled matrix output package piped directly out to browser download stream: photosint_stego_payload.png");
-});
-
-// XSS Sanitizer Helper
-function sanitizeHTML(str) {
-    return String(str).replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>').replace(/"/g, '"');
-}
+  log('Core structural diagnostics online... Ready for media ingestion array.', 'sys');
+})();
